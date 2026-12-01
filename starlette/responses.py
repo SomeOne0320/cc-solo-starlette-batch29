@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import http.cookies
+import inspect
 import json
 import os
 import stat
 import sys
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from email.utils import format_datetime, formatdate
 from functools import partial
@@ -23,7 +34,7 @@ from starlette._utils import create_collapsing_task_group
 from starlette.background import BackgroundTask
 from starlette.concurrency import iterate_in_threadpool
 from starlette.datastructures import URL, Headers, MutableHeaders
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import Message, Receive, Scope, Send
 
 
@@ -265,6 +276,147 @@ class StreamingResponse(Response):
         if scope["type"] == "websocket":
             send = self._wrap_websocket_denial_send(send)
             await self.stream_response(send)
+            if self.background is not None:
+                await self.background()
+            return
+
+        spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
+
+        if spec_version >= (2, 4):
+            try:
+                await self.stream_response(send)
+            except OSError:
+                raise ClientDisconnect()
+        else:
+            async with create_collapsing_task_group() as task_group:
+
+                async def wrap(func: Callable[[], Awaitable[None]]) -> None:
+                    await func()
+                    task_group.cancel_scope.cancel()
+
+                task_group.start_soon(wrap, partial(self.stream_response, send))
+                await wrap(partial(self.listen_for_disconnect, receive))
+
+        if self.background is not None:
+            await self.background()
+
+
+@dataclass(frozen=True, slots=True)
+class ServerSentEvent:
+    """A single Server-Sent Events message.
+
+    `id` is the numeric position of the event and is written to the SSE
+    `id:` field. Reconnecting clients send the last received id back through
+    the `Last-Event-ID` header. `data` may span several lines, each of them
+    emitted on its own `data:` line, and `event` optionally names the event.
+    """
+
+    id: int
+    data: str
+    event: str | None = None
+
+
+EventStream = AsyncGenerator[ServerSentEvent, None]
+EventSourceFactory = Callable[[int | None], EventStream | Awaitable[EventStream]]
+
+
+class EventStreamResponse(Response):
+    """A `text/event-stream` response that resumes from a numeric cursor.
+
+    The `Last-Event-ID` request header is parsed into an integer cursor that
+    is handed to `event_source_factory`, together with `None` for a first
+    connection. Events whose id is not greater than the cursor are skipped,
+    so a replay source may re-read the event at the boundary to avoid losing
+    records. Events are rendered in the SSE text format and forwarded one at
+    a time without buffering the whole replay. When the client disconnects,
+    the event source iterator is closed and no further events are read.
+
+    A non-numeric or negative `Last-Event-ID` header is rejected with a
+    `400 Bad Request` response before the event source factory is called.
+    """
+
+    media_type = "text/event-stream"
+
+    def __init__(
+        self,
+        request: Request,
+        event_source_factory: EventSourceFactory,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+        background: BackgroundTask | None = None,
+    ) -> None:
+        self.request = request
+        self.event_source_factory = event_source_factory
+        self.last_event_id: int | None = None
+        last_event_id = request.headers.get("last-event-id")
+        self.invalid_cursor = False
+        if last_event_id is not None:
+            try:
+                cursor = int(last_event_id)
+            except ValueError:
+                self.invalid_cursor = True
+            else:
+                if cursor < 0:
+                    self.invalid_cursor = True
+                else:
+                    self.last_event_id = cursor
+        self.status_code = status_code
+        self.media_type = self.media_type if media_type is None else media_type
+        self.background = background
+        self.init_headers(headers)
+
+    @staticmethod
+    def _render_event(event: ServerSentEvent) -> str:
+        lines = []
+        if event.event is not None:
+            lines.append(f"event: {event.event}")
+        lines.append(f"id: {event.id}")
+        for line in event.data.split("\n"):
+            lines.append(f"data: {line.removesuffix(chr(13))}")
+        return "\r\n".join(lines) + "\r\n\r\n"
+
+    async def listen_for_disconnect(self, receive: Receive) -> None:
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                break
+
+    async def stream_response(self, send: Send) -> None:
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        event_source = self.event_source_factory(self.last_event_id)
+        if inspect.isawaitable(event_source):
+            event_stream = await event_source
+        else:
+            event_stream = event_source
+        last_sent_id = self.last_event_id
+        try:
+            async for event in event_stream:
+                if last_sent_id is not None and event.id <= last_sent_id:
+                    # Replay sources may re-read the boundary event; drop it.
+                    continue
+                last_sent_id = event.id
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": self._render_event(event).encode(self.charset),
+                        "more_body": True,
+                    }
+                )
+        finally:
+            # Closing must finish even when the stream is cancelled on disconnect.
+            with anyio.CancelScope(shield=True):
+                await event_stream.aclose()
+
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            send = self._wrap_websocket_denial_send(send)
+
+        if self.invalid_cursor:
+            response = PlainTextResponse("Invalid Last-Event-ID header.", status_code=400)
+            await response(scope, receive, send)
             if self.background is not None:
                 await self.background()
             return

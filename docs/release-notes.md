@@ -2,6 +2,12 @@
 toc_depth: 2
 ---
 
+## Unreleased
+
+#### Added
+
+* Add `EventStreamResponse`, a `text/event-stream` response that resumes from the numeric `Last-Event-ID` header, skips replayed events at the boundary, renders multi-line data and optional event names in the SSE format, streams events one at a time from a caller-provided async generator, and closes the generator when the client disconnects. An invalid `Last-Event-ID` header is rejected with `400 Bad Request` before the event source starts.
+
 ## 1.10.0 (October 24, 2026)
 
 #### Changed

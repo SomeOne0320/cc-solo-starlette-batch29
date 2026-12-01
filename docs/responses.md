@@ -177,6 +177,31 @@ async def app(scope, receive, send):
 
 Have in mind that <a href="https://docs.python.org/3/glossary.html#term-file-like-object" target="_blank">file-like</a> objects (like those created by `open()`) are normal iterators. So, you can return them directly in a `StreamingResponse`.
 
+### EventStreamResponse
+
+A [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html) response that can resume from a numeric event id. It takes a `Request` and an event source factory instead of a body. The factory receives the integer cursor parsed from the `Last-Event-ID` request header, or `None` for a first connection, and returns an async generator of `ServerSentEvent` objects. Each event carries a numeric `id`, a `data` string (which may span several lines) and an optional `event` name.
+
+Events are forwarded one at a time as they are produced, so a long replay is never buffered in memory. Any event whose id is not greater than the cursor is skipped, which lets a replay source re-read the boundary record without risking a duplicate on the wire. When the client disconnects, the event source generator is closed and no further events are read. A `Last-Event-ID` header that is not a non-negative integer is rejected with a `400 Bad Request` response before the factory is called.
+
+```python
+from starlette.requests import Request
+from starlette.responses import EventStreamResponse, ServerSentEvent
+
+
+async def event_source(cursor):
+    for event_id in range((cursor or 0) + 1, 100):
+        yield ServerSentEvent(id=event_id, data=f"message {event_id}")
+
+
+async def app(scope, receive, send):
+    assert scope["type"] == "http"
+    request = Request(scope, receive)
+    response = EventStreamResponse(request, event_source)
+    await response(scope, receive, send)
+```
+
+A factory may also be a coroutine that returns an async generator, for example when the cursor must first be used to open a database or message-broker connection.
+
 ### FileResponse
 
 Asynchronously streams a file as the response.
@@ -213,4 +238,4 @@ with the requested range of bytes. If the range is invalid, the response will be
 
 #### [EventSourceResponse](https://github.com/sysid/sse-starlette)
 
-A response class that implements [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html). It enables event streaming from the server to the client without the complexity of websockets.
+A response class that implements [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html). It enables event streaming from the server to the client without the complexity of websockets. For resume-from-`Last-Event-ID` streaming backed by your own async iterator, use the built-in `EventStreamResponse` above.
