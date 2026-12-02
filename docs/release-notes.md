@@ -2,6 +2,12 @@
 toc_depth: 2
 ---
 
+## Unreleased
+
+#### Added
+
+* Add `LanguageResponse`, which selects a language-specific response factory from the request's `Accept-Language` header with case-insensitive prefix matching, explicit `q=0` rejection, `406 Not Acceptable` fallback and an `Accept-Language` entry in `Vary`. `HEAD` requests are negotiated without calling a factory.
+
 ## 1.10.0 (October 24, 2026)
 
 #### Changed

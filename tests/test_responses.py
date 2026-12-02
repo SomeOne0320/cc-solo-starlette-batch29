@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -17,10 +17,20 @@ import pytest
 from python_multipart import MultipartParser
 
 from starlette import status
+from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.responses import (
+    FileResponse,
+    JSONResponse,
+    LanguageResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+from starlette.routing import Route
 from starlette.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 from tests.types import TestClientFactory
@@ -1300,3 +1310,290 @@ async def test_file_response_multi_range_unexpected_eof(tmp_path: Path) -> None:
             ),
         ):
             await client.get("/", headers={"Range": "bytes=0-2,5-7"})
+
+
+def _language_client(
+    test_client_factory: TestClientFactory,
+    bodies: dict[str, bytes],
+    default_language: str = "en",
+    *,
+    stream: set[str] | None = None,
+    vary: dict[str, str] | None = None,
+) -> tuple[TestClient, list[str]]:
+    stream = stream or set()
+    vary = vary or {}
+    factory_calls: list[str] = []
+
+    def make_factory(language: str) -> Callable[[], Response]:
+        def factory() -> Response:
+            factory_calls.append(language)
+            headers = {"x-language": language}
+            if language in vary:
+                headers["vary"] = vary[language]
+            if language in stream:
+
+                async def chunks() -> AsyncIterator[bytes]:
+                    yield bodies[language][:1]
+                    yield bodies[language][1:]
+
+                return StreamingResponse(chunks(), media_type="text/plain", headers=headers)
+            return PlainTextResponse(bodies[language], headers=headers)
+
+        return factory
+
+    languages = {language: make_factory(language) for language in bodies}
+
+    async def policy(request: Request) -> LanguageResponse:
+        return LanguageResponse(request, languages, default_language)
+
+    app = Starlette(routes=[Route("/policy", policy, methods=["GET", "HEAD"])])
+    return test_client_factory(app), factory_calls
+
+
+POLICY_BODIES = {
+    "en": b"hello",
+    "en-GB": b"hello governor",
+    "fr": b"bonjour",
+    "de": b"hallo",
+}
+
+
+def test_language_response_default_without_preferences(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy")
+
+    assert response.status_code == 200
+    assert response.content == b"hello"
+    assert response.headers["content-language"] == "en"
+    assert response.headers["vary"] == "Accept-Language"
+    assert response.headers["x-language"] == "en"
+    assert calls == ["en"]
+
+
+def test_language_response_exact_match_is_case_insensitive(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": "FR, en;q=0.5"})
+    assert response.content == b"bonjour"
+    assert response.headers["content-language"] == "fr"
+    assert calls == ["fr"]
+
+    response = client.get("/policy", headers={"Accept-Language": "EN-gb"})
+    assert response.content == b"hello governor"
+    assert response.headers["content-language"] == "en-GB"
+    assert calls == ["fr", "en-GB"]
+
+
+def test_language_response_generic_preference_matches_region(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, _ = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": "en;q=0.1, en-GB;q=0.2"})
+    assert response.content == b"hello governor"
+
+
+def test_language_response_unsupported_region_falls_back_to_base(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": "fr-FR"})
+    assert response.content == b"bonjour"
+    assert response.headers["content-language"] == "fr"
+    assert calls == ["fr"]
+
+    # An unsupported English region must not select the British variant.
+    response = client.get("/policy", headers={"Accept-Language": "en-US, en-GB;q=0.8"})
+    assert response.content == b"hello"
+    assert response.headers["content-language"] == "en"
+
+
+def test_language_response_equal_weight_uses_request_order(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, _ = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": "de, fr"})
+    assert response.content == b"hallo"
+
+    response = client.get("/policy", headers={"Accept-Language": "fr, de"})
+    assert response.content == b"bonjour"
+
+
+def test_language_response_then_server_registration_order(
+    test_client_factory: TestClientFactory,
+) -> None:
+    # A single generic range matches both English variants at equal weight.
+    client, _ = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": "en"})
+    assert response.content == b"hello"
+    assert response.headers["content-language"] == "en"
+
+
+def test_language_response_explicit_rejection_is_not_reselected(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(test_client_factory, POLICY_BODIES)
+
+    # The generic preference must not bring the rejected variant back.
+    response = client.get("/policy", headers={"Accept-Language": "en-GB;q=0, en"})
+    assert response.content == b"hello"
+    assert response.headers["content-language"] == "en"
+
+    # The wildcard must not bring the rejected variant back either.
+    response = client.get("/policy", headers={"Accept-Language": "en-GB;q=0, *;q=0.5"})
+    assert response.headers["content-language"] != "en-GB"
+
+    # An explicit positive preference overrides a wildcard rejection.
+    response = client.get("/policy", headers={"Accept-Language": "en-GB;q=0.8, *;q=0"})
+    assert response.content == b"hello governor"
+    assert "en-GB" in calls
+
+
+def test_language_response_returns_406_when_nothing_acceptable(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": "ja"})
+    assert response.status_code == 406
+    assert response.headers["vary"] == "Accept-Language"
+    assert calls == []
+
+    response = client.get("/policy", headers={"Accept-Language": "*;q=0"})
+    assert response.status_code == 406
+    assert calls == []
+
+
+def test_language_response_malformed_header_falls_back_to_default(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(test_client_factory, POLICY_BODIES)
+
+    response = client.get("/policy", headers={"Accept-Language": ";;;;, fr"})
+    assert response.content == b"bonjour"
+    assert calls == ["fr"]
+
+    response = client.get("/policy", headers={"Accept-Language": ";;;;"})
+    assert response.content == b"hello"
+
+    # A malformed tag is skipped in favour of the following valid one.
+    response = client.get("/policy", headers={"Accept-Language": "not_a_tag, fr"})
+    assert response.content == b"bonjour"
+
+    # Non-numeric or out-of-range weights invalidate their range, leaving no
+    # usable preference; a bare non-quality parameter is ignored.
+    response = client.get("/policy", headers={"Accept-Language": "fr;bogus-parameter"})
+    assert response.content == b"bonjour"
+    for header in ("fr;q=not-a-number", "fr;q=2", "fr;q=-0.1"):
+        response = client.get("/policy", headers={"Accept-Language": header})
+        assert response.content == b"hello", header
+    # The two fr selections above, the default en for the empty header, then
+    # three more default-en fallbacks for the invalid weight ranges.
+    assert calls == ["fr", "en", "fr", "fr", "en", "en", "en"]
+
+
+def test_language_response_preserves_factory_status_and_headers(
+    test_client_factory: TestClientFactory,
+) -> None:
+    def make_factory(language: str) -> Callable[[], Response]:
+        def factory() -> Response:
+            return JSONResponse(
+                {"language": language},
+                status_code=400,
+                headers={"x-custom": "preserved"},
+            )
+
+        return factory
+
+    async def policy(request: Request) -> LanguageResponse:
+        return LanguageResponse(request, {"en": make_factory("en"), "fr": make_factory("fr")}, "en")
+
+    client = test_client_factory(Starlette(routes=[Route("/policy", policy)]))
+    response = client.get("/policy", headers={"Accept-Language": "fr"})
+
+    assert response.status_code == 400
+    assert response.json() == {"language": "fr"}
+    assert response.headers["x-custom"] == "preserved"
+    assert response.headers["content-language"] == "fr"
+    assert response.headers["vary"] == "Accept-Language"
+
+
+def test_language_response_streams_selected_body(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(
+        test_client_factory,
+        {"en": b"hello", "zh": "你好".encode()},
+        stream={"zh"},
+    )
+
+    response = client.get("/policy", headers={"Accept-Language": "zh"})
+
+    assert response.status_code == 200
+    assert response.content == "你好".encode()
+    assert response.headers["content-language"] == "zh"
+    assert response.headers["x-language"] == "zh"
+    assert calls == ["zh"]
+
+
+def test_language_response_head_does_not_call_factory(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, calls = _language_client(
+        test_client_factory,
+        POLICY_BODIES,
+        stream={"en", "en-GB", "fr", "de"},
+    )
+
+    response = client.head("/policy", headers={"Accept-Language": "fr"})
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers["content-language"] == "fr"
+    assert response.headers["vary"] == "Accept-Language"
+    assert calls == []
+
+    # GET and HEAD negotiate the same language.
+    get_response = client.get("/policy", headers={"Accept-Language": "fr"})
+    assert get_response.headers["content-language"] == response.headers["content-language"]
+    calls.clear()
+
+    # HEAD probes still get 406 and Vary without touching a factory.
+    response = client.head("/policy", headers={"Accept-Language": "ja"})
+    assert response.status_code == 406
+    assert response.headers["vary"] == "Accept-Language"
+    assert calls == []
+
+
+def test_language_response_merges_existing_vary_without_duplicates(
+    test_client_factory: TestClientFactory,
+) -> None:
+    client, _ = _language_client(
+        test_client_factory,
+        {"en": b"hello", "fr": b"bonjour"},
+        vary={"en": "Cookie", "fr": "Cookie, Accept-Language"},
+    )
+
+    response = client.get("/policy", headers={"Accept-Language": "en"})
+    assert response.headers["vary"] == "Cookie, Accept-Language"
+
+    # The factory already declared Accept-Language: it must not be duplicated.
+    response = client.get("/policy", headers={"Accept-Language": "fr"})
+    assert response.headers["vary"] == "Cookie, Accept-Language"
+
+
+def test_language_response_validates_arguments() -> None:
+    request = Request({"type": "http", "headers": [], "method": "GET"})
+
+    with pytest.raises(ValueError, match="At least one language"):
+        LanguageResponse(request, {}, "en")
+
+    with pytest.raises(ValueError, match="default language"):
+        LanguageResponse(request, {"en": lambda: Response()}, "fr")

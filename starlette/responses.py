@@ -8,6 +8,7 @@ import stat
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from email.utils import format_datetime, formatdate
 from functools import partial
@@ -23,7 +24,7 @@ from starlette._utils import create_collapsing_task_group
 from starlette.background import BackgroundTask
 from starlette.concurrency import iterate_in_threadpool
 from starlette.datastructures import URL, Headers, MutableHeaders
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import Message, Receive, Scope, Send
 
 
@@ -616,3 +617,189 @@ Content-Range: bytes {start}-{end - 1}/{max_size}\r
 """
             ).encode("latin-1"),
         )
+
+
+LanguageResponseFactory = Callable[[], Response]
+LanguageResponseMap = Mapping[str, LanguageResponseFactory]
+
+
+def _is_language_tag(value: str) -> bool:
+    # Grammar of a language tag as defined by RFC 5646, section 2.1.
+    # Only the shape of the tag is checked: 1-8 alphanumeric characters per
+    # subtag, separated by hyphens, without a leading or trailing hyphen.
+    return bool(value) and all(1 <= len(part) <= 8 and part.isalnum() for part in value.split("-"))
+
+
+@dataclass(frozen=True)
+class _LanguageRange:
+    language: str
+    quality: float
+    order: int
+
+
+def _parse_accept_language(header_value: str) -> list[_LanguageRange]:
+    """Parse an ``Accept-Language`` header into ranges ordered by declaration."""
+    ranges: list[_LanguageRange] = []
+    for order, item in enumerate(header_value.split(",")):
+        item = item.strip()
+        if not item or ";" in item[:1]:
+            continue
+        parts = [part.strip() for part in item.split(";")]
+        language = parts[0].lower()
+        if language != "*" and not _is_language_tag(language):
+            continue
+        quality = 1.0
+        for parameter in parts[1:]:
+            if "=" not in parameter:
+                # A bare token is a valid, non-quality parameter.
+                continue
+            key, value = parameter.split("=", 1)
+            if key.lower() == "q":
+                try:
+                    quality = float(value)
+                except ValueError:
+                    quality = -1.0
+                break
+        # Non-numeric or out-of-range weights invalidate the range, per RFC 9110.
+        if not 0.0 <= quality <= 1.0:
+            continue
+        ranges.append(_LanguageRange(language=language, quality=quality, order=order))
+    return ranges
+
+
+def _language_matches(range_language: str, available_language: str) -> bool:
+    """Return whether a language range matches an available language tag.
+
+    Matching is prefix based on both sides, per RFC 9110: a generic range
+    matches a more specific tag (``en`` matches ``en-GB``) and a specific
+    request range falls back to a generic tag (``en-US`` matches ``en``).
+    The ``*`` wildcard matches every tag.
+    """
+    if range_language == "*":
+        return True
+    if range_language == available_language:
+        return True
+    return available_language.startswith(range_language + "-") or range_language.startswith(available_language + "-")
+
+
+class LanguageResponse(Response):
+    """Negotiate the response language from the request's ``Accept-Language`` header.
+
+    The mapping associates each available language tag with a factory taking no
+    arguments and returning the response for that language. Language tags are
+    compared case-insensitively. Prefix matching works in both directions: a
+    generic preference matches registered regional variants (``en`` selects
+    ``en-GB``) and an unsupported region falls back to a registered base
+    language (``en-US`` selects ``en``). For each available tag, the most
+    specific matching range decides its weight; tags are then ranked by weight,
+    by the order of the request's preferences, and finally by the mapping's
+    registration order. A language explicitly rejected with a ``q=0`` weight is
+    never selected, not even through a generic preference or the ``*``
+    wildcard, while an explicit positive preference still overrides a
+    wildcard rejection.
+
+    When the request carries no usable language preference,
+    ``default_language`` is used. When preferences are present but no available
+    language is acceptable, a ``406 Not Acceptable`` response is sent. Only the
+    factory of the selected language is called, so the status code, headers and
+    streaming body of its response are preserved. For ``HEAD`` requests the
+    selection and response headers are computed without calling any factory or
+    opening a body.
+    """
+
+    def __init__(
+        self,
+        request: Request,
+        languages: LanguageResponseMap,
+        default_language: str,
+    ) -> None:
+        if not languages:
+            raise ValueError("At least one language must be provided.")
+        if default_language not in languages:
+            raise ValueError("The default language must be one of the available languages.")
+        self.request = request
+        self.languages = languages
+        self.default_language = default_language
+        self.background = None
+
+    @staticmethod
+    def _add_accept_language_vary(headers: MutableHeaders) -> None:
+        existing = {value.strip().lower() for vary_value in headers.getlist("vary") for value in vary_value.split(",")}
+        if "accept-language" not in existing:
+            headers.add_vary_header("Accept-Language")
+
+    def _negotiate_language(self) -> str | None:
+        """Return the selected language tag, or ``None`` for a 406 response."""
+        header = self.request.headers.get("accept-language")
+        if header is None:
+            return self.default_language
+
+        ranges = _parse_accept_language(header)
+        if not ranges:
+            return self.default_language
+
+        best_language: str | None = None
+        # Lower is better. Per RFC 9110, the most specific matching range
+        # decides the weight assigned to each available tag; tags are then
+        # compared by weight, request declaration order and finally the order
+        # in which the server registered them.
+        best_key: tuple[float, int, int, int] | None = None
+        for server_order, language in enumerate(self.languages):
+            normalized = language.lower()
+            # Only the most specific matching range applies to a tag: a q=0
+            # range rejects it and a wildcard never overrides an explicit one.
+            candidate: _LanguageRange | None = None
+            candidate_specificity = 3
+            for language_range in ranges:
+                if not _language_matches(language_range.language, normalized):
+                    continue
+                if language_range.language == normalized:
+                    specificity = 0
+                elif language_range.language == "*":
+                    # Any explicit range is more specific than the wildcard,
+                    # even when it is longer than the available tag.
+                    specificity = 3
+                else:
+                    specificity = 1
+                if candidate is None or specificity < candidate_specificity:
+                    candidate = language_range
+                    candidate_specificity = specificity
+            if candidate is None or candidate.quality == 0.0:
+                continue
+            key = (
+                -candidate.quality,
+                candidate.order,
+                candidate_specificity,
+                server_order,
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_language = language
+        return best_language
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            send = self._wrap_websocket_denial_send(send)
+
+        selected_language = self._negotiate_language()
+        if selected_language is None:
+            response: Response = PlainTextResponse("Not Acceptable", status_code=406)
+            self._add_accept_language_vary(response.headers)
+            await response(scope, receive, send)
+            return
+
+        if scope["type"] == "http" and scope["method"].upper() == "HEAD":
+            # Report the negotiated language and the Vary header without
+            # building a body: factories must not run for HEAD probes.
+            response = Response(
+                headers={"content-language": selected_language},
+                status_code=200,
+            )
+            self._add_accept_language_vary(response.headers)
+            await response(scope, receive, send)
+            return
+
+        response = self.languages[selected_language]()
+        response.headers.setdefault("content-language", selected_language)
+        self._add_accept_language_vary(response.headers)
+        await response(scope, receive, send)

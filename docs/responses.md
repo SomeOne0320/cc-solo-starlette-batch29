@@ -151,6 +151,56 @@ async def app(scope, receive, send):
     await response(scope, receive, send)
 ```
 
+### LanguageResponse
+
+Selects one of several language-specific responses by negotiating the
+request's `Accept-Language` header. Pass the incoming `Request`, a mapping of
+available language tags to zero-argument response factories, and the default
+language used when the request states no preference. Existing routes can keep
+returning plain responses; `LanguageResponse` is only needed where the content
+varies by language.
+
+```python
+from starlette.requests import Request
+from starlette.responses import LanguageResponse, PlainTextResponse
+
+
+async def app(scope, receive, send):
+    request = Request(scope, receive)
+
+    def english():
+        return PlainTextResponse("Hello, world!")
+
+    def french():
+        return PlainTextResponse("Bonjour, le monde !")
+
+    response = LanguageResponse(
+        request,
+        languages={"en": english, "fr": french},
+        default_language="en",
+    )
+    await response(scope, receive, send)
+```
+
+Language tags are compared case-insensitively. Matching is prefix based: a
+generic preference such as `en` matches a registered regional variant such as
+`en-GB`, and an unsupported region such as `en-US` falls back to a registered
+base language such as `en`. When several languages remain tied, the request's
+declaration order wins, followed by the order in which the languages were
+registered in the mapping. A language explicitly rejected with `q=0` is never
+selected, not even through a generic preference or the `*` wildcard.
+
+Only the factory of the selected language is called, so its status code,
+headers (including streaming bodies from `StreamingResponse`) are preserved.
+The selected tag is added to the response as `Content-Language`, and
+`Accept-Language` is appended to an existing `Vary` header without
+duplicating it. If the request carries preferences but none of the available
+languages is acceptable, a `406 Not Acceptable` response is returned instead.
+
+Because selection happens before any factory runs, `HEAD` requests receive the
+negotiated `Content-Language` and `Vary` headers without opening a body file
+or executing a factory. `GET` and `HEAD` use the same language selection.
+
 ### StreamingResponse
 
 Takes an async generator or a normal generator/iterator and streams the response body.
