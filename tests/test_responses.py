@@ -906,6 +906,273 @@ async def test_streaming_response_runs_background_on_websocket_scope() -> None:
     ]
 
 
+TRAILERS_SCOPE: Scope = {
+    "type": "http",
+    "method": "GET",
+    "extensions": {"http.response.trailers": {}},
+    "asgi": {"spec_version": "2.4"},
+}
+
+
+@pytest.mark.anyio
+async def test_streaming_response_sends_trailers_after_body() -> None:
+    sent: list[Message] = []
+    rows = 0
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def stream() -> AsyncIterator[bytes]:
+        nonlocal rows
+        for chunk in (b"aaa", b"bbb", b"ccc"):
+            rows += 1
+            yield chunk
+
+    def row_count() -> str:
+        return str(rows)
+
+    response = StreamingResponse(stream(), trailers={"x-row-count": row_count})
+    await response(TRAILERS_SCOPE, receive, send)
+
+    assert [message["type"] for message in sent] == [
+        "http.response.start",
+        "http.response.body",
+        "http.response.body",
+        "http.response.body",
+        "http.response.body",
+        "http.response.trailers",
+    ]
+    assert sent[0]["trailers"] is True
+    assert sent[-2] == {"type": "http.response.body", "body": b"", "more_body": False}
+    assert sent[-1] == {"type": "http.response.trailers", "headers": [(b"x-row-count", b"3")]}
+
+
+@pytest.mark.anyio
+async def test_streaming_response_trailers_supports_async_getters_and_value_types() -> None:
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"data"
+
+    async def async_getter() -> bytes:
+        return b"async-value"
+
+    def sync_getter() -> str:
+        return "42"
+
+    response = StreamingResponse(
+        stream(),
+        trailers={
+            "x-async": async_getter,
+            "x-sync": sync_getter,
+            "x-bytes": lambda: b"raw",
+            "x-memoryview": lambda: memoryview(b"view"),
+        },
+    )
+    await response(TRAILERS_SCOPE, receive, send)
+
+    assert sent[-1] == {
+        "type": "http.response.trailers",
+        "headers": [
+            (b"x-async", b"async-value"),
+            (b"x-sync", b"42"),
+            (b"x-bytes", b"raw"),
+            (b"x-memoryview", b"view"),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_streaming_response_trailers_disabled_without_extension() -> None:
+    sent: list[Message] = []
+    getter_calls = 0
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    def getter() -> str:
+        nonlocal getter_calls
+        getter_calls += 1
+        return "value"
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"hello"
+
+    scope: Scope = {"type": "http", "method": "GET", "extensions": {}, "asgi": {"spec_version": "2.4"}}
+    response = StreamingResponse(stream(), trailers={"x-trailer": getter})
+    await response(scope, receive, send)
+
+    assert "trailers" not in sent[0]
+    assert all(message["type"] != "http.response.trailers" for message in sent)
+    assert getter_calls == 0
+
+
+@pytest.mark.anyio
+async def test_streaming_response_trailers_disabled_for_head_requests() -> None:
+    sent: list[Message] = []
+    getter_calls = 0
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    def getter() -> str:
+        nonlocal getter_calls
+        getter_calls += 1
+        return "value"
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"hello"
+
+    scope: Scope = {
+        "type": "http",
+        "method": "HEAD",
+        "extensions": {"http.response.trailers": {}},
+        "asgi": {"spec_version": "2.4"},
+    }
+    response = StreamingResponse(stream(), trailers={"x-trailer": getter})
+    await response(scope, receive, send)
+
+    assert "trailers" not in sent[0]
+    assert all(message["type"] != "http.response.trailers" for message in sent)
+    assert getter_calls == 0
+
+
+@pytest.mark.anyio
+async def test_streaming_response_trailers_getters_not_called_when_body_fails() -> None:
+    getter_calls = 0
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        pass
+
+    def getter() -> str:
+        nonlocal getter_calls
+        getter_calls += 1
+        return "value"
+
+    async def broken_stream() -> AsyncIterator[bytes]:
+        yield b"ok"
+        raise RuntimeError("stream failed")
+
+    response = StreamingResponse(broken_stream(), trailers={"x-trailer": getter})
+    with pytest.raises(RuntimeError, match="stream failed"):
+        await response(TRAILERS_SCOPE, receive, send)
+
+    assert getter_calls == 0
+
+
+@pytest.mark.anyio
+async def test_streaming_response_trailers_getters_not_called_on_disconnect() -> None:
+    getter_calls = 0
+    streamed = 0
+
+    disconnected = anyio.Event()
+
+    async def receive_disconnect() -> Message:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        nonlocal streamed
+        if message["type"] == "http.response.body":
+            streamed += len(message.get("body", b""))
+            # Simulate disconnection after download has started
+            if streamed >= 16:
+                disconnected.set()
+
+    def getter() -> str:
+        nonlocal getter_calls
+        getter_calls += 1
+        return "value"
+
+    async def endless_stream() -> AsyncIterator[bytes]:
+        while True:
+            await anyio.sleep(0)
+            yield b"chunk "
+
+    # No spec_version means the disconnect-listening task group path is used.
+    scope: Scope = {"type": "http", "method": "GET", "extensions": {"http.response.trailers": {}}}
+    response = StreamingResponse(endless_stream(), trailers={"x-trailer": getter})
+    with anyio.move_on_after(1) as cancel_scope:
+        await response(scope, receive_disconnect, send)
+
+    assert not cancel_scope.cancel_called, "Content streaming should stop itself."
+    assert getter_calls == 0
+
+
+@pytest.mark.anyio
+async def test_streaming_response_trailers_runs_background_afterwards() -> None:
+    sent: list[Message] = []
+    background_calls = 0
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def background() -> None:
+        nonlocal background_calls
+        background_calls += 1
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"data"
+
+    response = StreamingResponse(
+        stream(),
+        background=BackgroundTask(background),
+        trailers={"x-trailer": lambda: "value"},
+    )
+    await response(TRAILERS_SCOPE, receive, send)
+
+    assert sent[-1]["type"] == "http.response.trailers"
+    assert background_calls == 1
+
+
+def test_streaming_response_trailers_end_to_end(test_client_factory: TestClientFactory) -> None:
+    rows = 0
+
+    async def numbers() -> AsyncIterator[bytes]:
+        nonlocal rows
+        for number in range(5):
+            rows += 1
+            yield f"row{number};".encode()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        response = StreamingResponse(numbers(), media_type="text/plain", trailers={"x-row-count": lambda: str(rows)})
+        await response(scope, receive, send)
+
+    client = test_client_factory(app)
+    response = client.get("/", headers={"te": "trailers"})
+
+    assert response.content == b"row0;row1;row2;row3;row4;"
+    assert response.extensions["http.response.trailers"] == [(b"x-row-count", b"5")]
+    assert "x-row-count" not in response.headers
+
+
 README = """\
 # BáiZé
 

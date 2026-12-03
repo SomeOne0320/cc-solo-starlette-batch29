@@ -2,6 +2,12 @@
 toc_depth: 2
 ---
 
+## Unreleased
+
+#### Added
+
+* Add an optional `trailers` argument to `StreamingResponse`, mapping trailer field names to zero-argument callables whose values are sent as ASGI HTTP trailers after the body finishes streaming. Trailers are only used on connections that support the `http.response.trailers` extension, and the callables are skipped when the body fails or is not sent. Trailers produced by the response are now forwarded through `BaseHTTPMiddleware` in order.
+
 ## 1.10.0 (October 24, 2026)
 
 #### Changed

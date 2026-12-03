@@ -177,6 +177,36 @@ async def app(scope, receive, send):
 
 Have in mind that <a href="https://docs.python.org/3/glossary.html#term-file-like-object" target="_blank">file-like</a> objects (like those created by `open()`) are normal iterators. So, you can return them directly in a `StreamingResponse`.
 
+#### HTTP trailers
+
+Some values, such as the number of rows written by a report, can only be determined once the whole body has been streamed. `StreamingResponse` accepts an optional `trailers` argument: a mapping of trailer field names to zero-argument callables that return the field value. Both regular functions and async functions are supported, and values may be strings, bytes or `memoryview` objects.
+
+The callables are only invoked after the body has finished streaming, so the report can be generated lazily while the response is already being sent. Trailers are only emitted when the connection supports the ASGI `http.response.trailers` extension and the request is not a `HEAD` request. When trailers are unavailable, the body streams exactly as before and the callables are never called. Likewise, if the body generator raises or the client disconnects before the body completes, none of the callables run.
+
+```python
+from starlette.responses import StreamingResponse
+
+
+async def app(scope, receive, send):
+    rows = 0
+
+    async def generate_report():
+        nonlocal rows
+        for number in range(1, 6):
+            rows += 1
+            yield f"row {number}\n".encode()
+
+    async def row_count():
+        return str(rows)
+
+    response = StreamingResponse(
+        generate_report(),
+        media_type="text/csv",
+        trailers={"x-row-count": row_count},
+    )
+    await response(scope, receive, send)
+```
+
 ### FileResponse
 
 Asynchronously streams a file as the response.

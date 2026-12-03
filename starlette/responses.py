@@ -19,9 +19,9 @@ from urllib.parse import quote
 import anyio
 import anyio.to_thread
 
-from starlette._utils import create_collapsing_task_group
+from starlette._utils import create_collapsing_task_group, is_async_callable
 from starlette.background import BackgroundTask
-from starlette.concurrency import iterate_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.datastructures import URL, Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Receive, Scope, Send
@@ -222,6 +222,9 @@ Content = str | bytes | memoryview
 SyncContentStream = Iterable[Content]
 AsyncContentStream = AsyncIterable[Content]
 ContentStream = AsyncContentStream | SyncContentStream
+TrailerValue = str | bytes | memoryview
+TrailerGetter = Callable[[], TrailerValue | Awaitable[TrailerValue]]
+Trailers = Mapping[str, TrailerGetter]
 
 
 class StreamingResponse(Response):
@@ -234,6 +237,7 @@ class StreamingResponse(Response):
         headers: Mapping[str, str] | None = None,
         media_type: str | None = None,
         background: BackgroundTask | None = None,
+        trailers: Trailers | None = None,
     ) -> None:
         if isinstance(content, AsyncIterable):
             self.body_iterator = content
@@ -242,6 +246,7 @@ class StreamingResponse(Response):
         self.status_code = status_code
         self.media_type = self.media_type if media_type is None else media_type
         self.background = background
+        self.trailers = trailers
         self.init_headers(headers)
 
     async def listen_for_disconnect(self, receive: Receive) -> None:
@@ -250,8 +255,16 @@ class StreamingResponse(Response):
             if message["type"] == "http.disconnect":
                 break
 
-    async def stream_response(self, send: Send) -> None:
-        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+    async def stream_response(self, scope: Scope, send: Send) -> None:
+        trailers = self._get_supported_trailers(scope)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+                **({"trailers": True} if trailers is not None else {}),
+            }
+        )
         async for chunk in self.body_iterator:
             if isinstance(chunk, memoryview):
                 chunk = chunk.cast("B") if chunk.c_contiguous else chunk.tobytes()
@@ -261,10 +274,34 @@ class StreamingResponse(Response):
 
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
+        if trailers is not None:
+            raw_trailers: list[tuple[bytes, bytes]] = []
+            for name, getter in trailers.items():
+                if is_async_callable(getter):
+                    value = await getter()
+                else:
+                    value = await run_in_threadpool(getter)
+                if isinstance(value, memoryview):
+                    value = value.cast("B") if value.c_contiguous else value.tobytes()
+                elif not isinstance(value, bytes):
+                    value = value.encode(self.charset)
+                raw_trailers.append((name.lower().encode("latin-1"), value))
+            await send({"type": "http.response.trailers", "headers": raw_trailers})
+
+    def _get_supported_trailers(self, scope: Scope) -> Trailers | None:
+        if (
+            self.trailers
+            and scope["type"] == "http"
+            and "http.response.trailers" in scope.get("extensions", {})
+            and scope.get("method", "GET").upper() != "HEAD"
+        ):
+            return self.trailers
+        return None
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
             send = self._wrap_websocket_denial_send(send)
-            await self.stream_response(send)
+            await self.stream_response(scope, send)
             if self.background is not None:
                 await self.background()
             return
@@ -273,7 +310,7 @@ class StreamingResponse(Response):
 
         if spec_version >= (2, 4):
             try:
-                await self.stream_response(send)
+                await self.stream_response(scope, send)
             except OSError:
                 raise ClientDisconnect()
         else:
@@ -283,7 +320,7 @@ class StreamingResponse(Response):
                     await func()
                     task_group.cancel_scope.cancel()
 
-                task_group.start_soon(wrap, partial(self.stream_response, send))
+                task_group.start_soon(wrap, partial(self.stream_response, scope, send))
                 await wrap(partial(self.listen_for_disconnect, receive))
 
         if self.background is not None:

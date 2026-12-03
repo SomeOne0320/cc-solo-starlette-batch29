@@ -129,15 +129,26 @@ class BaseHTTPMiddleware:
 
                 return message
 
+            trailers_expected = False
+
             async def send_no_error(message: Message) -> None:
+                nonlocal trailers_expected
+                if message["type"] == "http.response.start":
+                    trailers_expected = message.get("trailers", False)
                 try:
                     await send_stream.send(message)
                 except anyio.BrokenResourceError:
                     # recv_stream has been closed, i.e. response_sent has been set.
                     return
 
-                if message["type"] == "http.response.pathsend" or (
-                    message["type"] == "http.response.body" and not message.get("more_body", False)
+                if (
+                    message["type"] == "http.response.pathsend"
+                    or (message["type"] == "http.response.trailers" and not message.get("more_trailers", False))
+                    or (
+                        not trailers_expected
+                        and message["type"] == "http.response.body"
+                        and not message.get("more_body", False)
+                    )
                 ):
                     await response_sent.wait()
 
@@ -180,21 +191,41 @@ class BaseHTTPMiddleware:
                 raise RuntimeError("No response returned.")
 
             assert message["type"] == "http.response.start"
+            trailers_expected = message.get("trailers", False)
 
             async def body_stream() -> BodyStreamGenerator:
                 async for message in recv_stream:
                     if message["type"] == "http.response.pathsend":
                         yield message
                         break
+                    elif message["type"] == "http.response.trailers":
+                        yield message
+                        if not message.get("more_trailers", False):
+                            break
+                        continue
                     assert message["type"] == "http.response.body", f"Unexpected message: {message}"
                     body = message.get("body", b"")
-                    if body:
-                        yield body
-                    if not message.get("more_body", False):
+                    more_body = message.get("more_body", False)
+                    if more_body:
+                        if body:
+                            yield body
+                    elif not trailers_expected:
+                        if body:
+                            yield body
                         break
+                    elif body:
+                        # A final chunk carrying data is replayed as a message, so that
+                        # it closes the body before any trailers are forwarded.
+                        yield message
+                    else:
+                        # The trailers follow. Replay the empty final body message so
+                        # that it is sent before them, without generating an extra
+                        # closing body message afterwards.
+                        yield message
 
             response = _StreamingResponse(status_code=message["status"], content=body_stream(), info=info)
             response.raw_headers = message.get("headers", [])
+            response.trailers = trailers_expected
             return response
 
         send_stream, recv_stream = anyio.create_memory_object_stream[Message]()
@@ -226,6 +257,7 @@ class _StreamingResponse(Response):
         self.media_type = media_type
         self.init_headers(headers)
         self.background = None
+        self.trailers = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if self.info is not None:
@@ -235,14 +267,17 @@ class _StreamingResponse(Response):
                 "type": "http.response.start",
                 "status": self.status_code,
                 "headers": self.raw_headers,
+                **({"trailers": True} if self.trailers else {}),
             }
         )
 
-        should_close_body = True
+        should_close_body = not self.trailers
         async for chunk in self.body_iterator:
             if isinstance(chunk, dict):
-                # We got an ASGI message which is not response body (eg: pathsend)
-                should_close_body = False
+                # We got an ASGI message which is not response body (eg: pathsend, trailers)
+                # or an upstream body message replayed to close the body before trailers.
+                if chunk["type"] != "http.response.body":
+                    should_close_body = False
                 await send(chunk)
                 continue
             await send({"type": "http.response.body", "body": chunk, "more_body": True})

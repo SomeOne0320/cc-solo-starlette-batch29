@@ -1299,6 +1299,83 @@ async def test_asgi_pathsend_events(tmpdir: Path) -> None:
     assert events[1]["type"] == "http.response.pathsend"
 
 
+@pytest.mark.anyio
+async def test_base_http_middleware_trailers_asgi_events() -> None:
+    events: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [], "trailers": True})
+        await send({"type": "http.response.body", "body": b"hello", "more_body": True})
+        await send({"type": "http.response.body", "body": b" world", "more_body": False})
+        await send({"type": "http.response.trailers", "headers": [(b"x-item", b"one")]})
+
+    async def add_header(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        response = await call_next(request)
+        response.headers["x-added"] = "yes"
+        return response
+
+    middleware = BaseHTTPMiddleware(app, dispatch=add_header)
+    scope: Scope = {"type": "http", "extensions": {"http.response.trailers": {}}}
+
+    async def receive() -> Message:
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        events.append(message)
+
+    await middleware(scope, receive, send)
+
+    assert [message["type"] for message in events] == [
+        "http.response.start",
+        "http.response.body",
+        "http.response.body",
+        "http.response.trailers",
+    ]
+    assert events[0]["trailers"] is True
+    assert (b"x-added", b"yes") in events[0]["headers"]
+    assert events[1] == {"type": "http.response.body", "body": b"hello", "more_body": True}
+    assert events[2] == {"type": "http.response.body", "body": b" world", "more_body": False}
+    assert events[3] == {"type": "http.response.trailers", "headers": [(b"x-item", b"one")]}
+
+
+def test_base_http_middleware_forwards_streaming_response_trailers(
+    test_client_factory: TestClientFactory,
+) -> None:
+    rows = 0
+
+    async def numbers() -> AsyncGenerator[bytes, None]:
+        nonlocal rows
+        for number in range(3):
+            rows += 1
+            yield f"row{number};".encode()
+
+    class CountingMiddleware(BaseHTTPMiddleware):
+        async def dispatch(
+            self,
+            request: Request,
+            call_next: RequestResponseEndpoint,
+        ) -> Response:
+            response = await call_next(request)
+            response.headers["x-added"] = "yes"
+            return response
+
+    async def homepage(request: Request) -> StreamingResponse:
+        return StreamingResponse(numbers(), media_type="text/plain", trailers={"x-row-count": lambda: str(rows)})
+
+    app = Starlette(
+        routes=[Route("/", homepage)],
+        middleware=[Middleware(CountingMiddleware)],
+    )
+
+    client = test_client_factory(app)
+    response = client.get("/", headers={"te": "trailers"})
+
+    assert response.content == b"row0;row1;row2;"
+    assert response.headers["x-added"] == "yes"
+    assert "x-row-count" not in response.headers
+    assert response.extensions["http.response.trailers"] == [(b"x-row-count", b"3")]
+
+
 def test_error_context_propagation(test_client_factory: TestClientFactory) -> None:
     class PassthroughMiddleware(BaseHTTPMiddleware):
         async def dispatch(
