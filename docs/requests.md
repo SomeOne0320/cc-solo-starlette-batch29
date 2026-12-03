@@ -195,6 +195,33 @@ async with request.form() as form:
     object will be created to access underlying file, otherwise form-data part will be parsed and available as a raw
     string.
 
+##### Streaming form parts
+
+If you need to act on the first parts of a form—typically the regular input
+fields—before a possibly large file upload has finished transferring, use
+`request.iter_form_parts()`. It asynchronously yields each `(name, value)`
+pair as soon as the corresponding part is complete, in the order the parts
+arrive in the request body. Text fields are yielded as `str` and uploads as
+`UploadFile` instances, using the same spooled temporary file strategy as
+`request.form()`. Repeated field names are kept in their original order.
+
+```python
+async with aclosing(request.iter_form_parts()) as parts:
+    async for name, value in parts:
+        if isinstance(value, UploadFile):
+            content = await value.read()
+            await value.close()
+        else:
+            ...
+```
+
+The method accepts the same `max_files`, `max_fields` and `max_part_size`
+parameters as `request.form()`. Files that were already yielded are owned by
+the caller, which is responsible for closing them; files opened internally but
+not yet yielded are closed automatically when the iteration is abandoned early,
+when parsing fails, or when the client disconnects. Requests with any other
+content type yield nothing, matching `request.form()`.
+
 #### Application
 
 The originating Starlette application can be accessed via `request.app`.

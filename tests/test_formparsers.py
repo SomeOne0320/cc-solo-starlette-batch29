@@ -4,23 +4,24 @@ import codecs
 import os
 import threading
 from collections.abc import AsyncGenerator, Generator
-from contextlib import AbstractContextManager, nullcontext as does_not_raise
+from contextlib import AbstractContextManager, aclosing, nullcontext as does_not_raise
 from io import BytesIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import Any, ClassVar
 from unittest import mock
 
+import anyio
 import pytest
 
 from starlette.applications import Starlette
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.exceptions import StarletteDeprecationWarning
 from starlette.formparsers import FormMessage, FormParser, MultiPartException, MultiPartParser
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tests.types import TestClientFactory
 
 
@@ -1120,3 +1121,445 @@ async def test_urlencoded_stream_without_empty_final_chunk() -> None:
 
     parser = FormParser(Headers({"content-type": "application/x-www-form-urlencoded"}), stream())
     assert await parser.parse() == FormData([("first", "one"), ("second", "two")])
+
+
+# ---------------------------------------------------------------------------
+# Request.iter_form_parts()
+# ---------------------------------------------------------------------------
+
+
+def _request(messages: list[Message], *, content_type: str) -> Request:
+    async def receive() -> Message:
+        return messages.pop(0)
+
+    scope: Scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/",
+        "headers": [(b"content-type", content_type.encode("latin-1"))],
+    }
+    return Request(scope, receive)
+
+
+def _chunked_messages(chunks: list[bytes]) -> list[Message]:
+    messages: list[Message] = [{"type": "http.request", "body": chunk, "more_body": True} for chunk in chunks[:-1]]
+    messages.append({"type": "http.request", "body": chunks[-1]})
+    return messages
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_yields_first_field_before_rest_of_body() -> None:
+    # The first part (an options field), including its closing boundary, is
+    # delivered in its own ASGI chunk. The second chunk, containing the file
+    # upload, is only released after the first part has already been yielded.
+    chunks = [
+        b'--B\r\nContent-Disposition: form-data; name="option"\r\n\r\nearly\r\n--B\r\n',
+        b'Content-Disposition: form-data; name="file"; filename="f.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\n"
+        b"file contents\r\n",
+        b"--B--\r\n",
+    ]
+    messages = _chunked_messages(chunks)
+    second_chunk_ready = anyio.Event()
+    received_after_first = 0
+
+    async def receive() -> Message:
+        nonlocal received_after_first
+        message = messages.pop(0)
+        if message["body"] == chunks[1]:
+            # Do not hand over the file chunk until the caller explicitly lets
+            # the request continue, proving the first part arrived early.
+            await second_chunk_ready.wait()
+            received_after_first += 1
+        return message
+
+    scope: Scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/",
+        "headers": [(b"content-type", b"multipart/form-data; boundary=B")],
+    }
+    request = Request(scope, receive)
+
+    parts = request.iter_form_parts()
+    try:
+        with anyio.fail_after(5):
+            name, value = await parts.__anext__()
+        assert (name, value) == ("option", "early")
+        assert received_after_first == 0
+    finally:
+        # Release the remaining chunks and close the generator without
+        # consuming them.
+        second_chunk_ready.set()
+        await parts.aclose()
+    assert received_after_first == 0
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_keeps_repeated_field_order() -> None:
+    chunks = [
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="dup"\r\n\r\n'
+        b"one\r\n"
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="dup"\r\n\r\n',
+        b'two\r\n--B\r\nContent-Disposition: form-data; name="dup"\r\n\r\nthree\r\n--B--\r\n',
+    ]
+    request = _request(_chunked_messages(chunks), content_type="multipart/form-data; boundary=B")
+
+    async with aclosing(request.iter_form_parts()) as parts:
+        collected = [(name, value) async for name, value in parts]
+
+    assert collected == [("dup", "one"), ("dup", "two"), ("dup", "three")]
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_file_is_uploadfile_and_readable() -> None:
+    chunks = [
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="option"\r\n\r\n'
+        b"value\r\n"
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="f.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\n",
+        b"file contents\r\n--B--\r\n",
+    ]
+    request = _request(_chunked_messages(chunks), content_type="multipart/form-data; boundary=B")
+
+    received: list[tuple[str, Any]] = []
+    async with aclosing(request.iter_form_parts()) as parts:
+        async for name, value in parts:
+            received.append((name, value))
+
+    assert len(received) == 2
+    assert received[0] == ("option", "value")
+    name, upload = received[1]
+    assert name == "file"
+    assert isinstance(upload, UploadFile)
+    assert upload.filename == "f.txt"
+    assert upload.content_type == "text/plain"
+    # The parser finished the part before handing it out, so the whole content
+    # is available and the file position has been rewound.
+    assert await upload.read() == b"file contents"
+    await upload.close()
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_early_close_closes_unhanded_files() -> None:
+    tempfiles: list[SpooledTemporaryFile[bytes]] = []
+
+    def tracking_spooled(*args: Any, **kwargs: Any) -> SpooledTemporaryFile[bytes]:
+        tempfile = SpooledTemporaryFile(*args, **kwargs)
+        tempfiles.append(tempfile)
+        return tempfile
+
+    chunks = [
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="file1"; filename="a.txt"\r\n\r\n'
+        b"aaa\r\n"
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="file2"; filename="b.txt"\r\n\r\n'
+        b"bbb\r\n"
+        b"--B--\r\n",
+    ]
+    request = _request(_chunked_messages(chunks), content_type="multipart/form-data; boundary=B")
+
+    with mock.patch("starlette.formparsers.SpooledTemporaryFile", side_effect=tracking_spooled):
+        parts = request.iter_form_parts()
+        name, upload = await parts.__anext__()
+        assert name == "file1"
+        assert isinstance(upload, UploadFile)
+        # The first file was handed out, so it is caller-owned and stays open.
+        assert not upload.file.closed
+        await parts.aclose()
+
+    assert len(tempfiles) == 2
+    # The file that was never handed out must have been closed by the parser.
+    assert tempfiles[1].closed
+    # The yielded file stays open until the caller closes it.
+    assert not tempfiles[0].closed
+    await upload.close()
+    assert tempfiles[0].closed
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_early_close_after_text_field() -> None:
+    chunks = [
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="option"\r\n\r\n'
+        b"value\r\n"
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="f.txt"\r\n\r\n'
+        b"contents\r\n"
+        b"--B--\r\n",
+    ]
+    request = _request(_chunked_messages(chunks), content_type="multipart/form-data; boundary=B")
+
+    parts = request.iter_form_parts()
+    assert await parts.__anext__() == ("option", "value")
+    # No files have been opened yet, so closing is a no-op but must not raise.
+    await parts.aclose()
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_closes_files_on_client_disconnect() -> None:
+    tempfile = SpooledTemporaryFile[bytes]()
+    messages: list[Message] = [
+        {
+            "type": "http.request",
+            "body": (b'--B\r\nContent-Disposition: form-data; name="file"; filename="f.txt"\r\n\r\npartial'),
+            "more_body": True,
+        },
+        {"type": "http.disconnect"},
+    ]
+    request = _request(messages, content_type="multipart/form-data; boundary=B")
+
+    with (
+        mock.patch("starlette.formparsers.SpooledTemporaryFile", return_value=tempfile),
+        pytest.raises(ClientDisconnect),
+    ):
+        async with aclosing(request.iter_form_parts()) as parts:
+            async for _ in parts:
+                pass
+
+    assert tempfile.closed
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_closes_files_on_parse_error() -> None:
+    close_called = False
+
+    class FailingSpooledTemporaryFile(SpooledTemporaryFile[bytes]):
+        def write(self, s: Any) -> int:
+            raise OSError("disk full")
+
+        def close(self) -> None:
+            nonlocal close_called
+            close_called = True
+            super().close()
+
+    chunks = [
+        b'--B\r\nContent-Disposition: form-data; name="file"; filename="f.txt"\r\n\r\ncontents\r\n--B--\r\n',
+    ]
+    request = _request(
+        _chunked_messages(chunks),
+        content_type="multipart/form-data; boundary=B",
+    )
+
+    with (
+        mock.patch("starlette.formparsers.SpooledTemporaryFile", FailingSpooledTemporaryFile),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        async with aclosing(request.iter_form_parts()) as parts:
+            async for _ in parts:
+                pass
+
+    assert close_called
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_urlencoded_streams_fields() -> None:
+    chunks = [b"first=one&", b"second=two", b"&third=three"]
+    request = _request(
+        _chunked_messages(chunks),
+        content_type="application/x-www-form-urlencoded",
+    )
+
+    async with aclosing(request.iter_form_parts()) as parts:
+        collected = [(name, value) async for name, value in parts]
+
+    assert collected == [("first", "one"), ("second", "two"), ("third", "three")]
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_urlencoded_early_close() -> None:
+    chunks = [b"first=one&second=two&third=three"]
+    request = _request(
+        _chunked_messages(chunks),
+        content_type="application/x-www-form-urlencoded",
+    )
+
+    parts = request.iter_form_parts()
+    assert await parts.__anext__() == ("first", "one")
+    await parts.aclose()
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_yields_nothing_for_other_content_types() -> None:
+    request = _request(_chunked_messages([b'{"hello": "world"}']), content_type="application/json")
+
+    async with aclosing(request.iter_form_parts()) as parts:
+        assert [item async for item in parts] == []
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_applies_configurable_limits() -> None:
+    chunks = [
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="one"\r\n\r\n'
+        b"1\r\n"
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="two"\r\n\r\n'
+        b"2\r\n"
+        b"--B--\r\n",
+    ]
+    request = _request(_chunked_messages(chunks), content_type="multipart/form-data; boundary=B")
+
+    with pytest.raises(MultiPartException, match="Too many fields"):
+        async with aclosing(request.iter_form_parts(max_fields=1)) as parts:
+            async for _ in parts:
+                pass
+
+
+@pytest.mark.anyio
+async def test_iter_form_parts_matches_form_output() -> None:
+    chunks = [
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="field0"\r\n\r\n'
+        b"value0\r\n"
+        b"--B\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="file.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\n",
+        b"<file content>\r\n--B--\r\n",
+    ]
+    content_type = "multipart/form-data; boundary=B"
+
+    streamed_request = _request(_chunked_messages(chunks), content_type=content_type)
+    items: list[tuple[str, Any]] = []
+    async with aclosing(streamed_request.iter_form_parts()) as parts:
+        async for name, value in parts:
+            items.append((name, value))
+
+    assert [name for name, _ in items] == ["field0", "file"]
+    assert items[0] == ("field0", "value0")
+    name, upload = items[1]
+    assert name == "file"
+    assert isinstance(upload, UploadFile)
+    assert await upload.read() == b"<file content>"
+    await upload.close()
+
+    # `form()` must produce the same parts in the same order.
+    form_request = _request(_chunked_messages(chunks), content_type=content_type)
+    form = await form_request.form()
+    await form_request.close()
+    assert form.multi_items()[0] == ("field0", "value0")
+    form_file = form.multi_items()[1][1]
+    assert isinstance(form_file, UploadFile)
+    assert form_file.filename == "file.txt"
+
+
+@pytest.mark.anyio
+async def test_multipart_iter_parts_closes_files_on_early_close() -> None:
+    tempfile = SpooledTemporaryFile[bytes]()
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        yield (
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="example.txt"\r\n'
+            b"Content-Type: text/plain\r\n\r\n"
+            b"content\r\n"
+            b"--boundary--\r\n"
+        )
+
+    body = stream()
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        body,
+    )
+
+    with mock.patch("starlette.formparsers.SpooledTemporaryFile", return_value=tempfile):
+        async with aclosing(parser.iter_parts()) as parts:
+            name, upload = await parts.__anext__()
+            assert name == "file"
+            assert isinstance(upload, UploadFile)
+            # The yielded file is caller-owned: the parser must not close it...
+            await parts.aclose()
+        assert not tempfile.closed
+        # ...but closing it explicitly works.
+        await upload.close()
+        assert tempfile.closed
+    await body.aclose()
+
+
+def test_iter_form_parts_via_test_client(test_client_factory: TestClientFactory) -> None:
+    async def streaming_app(scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        output: list[Any] = []
+        async with aclosing(request.iter_form_parts()) as parts:
+            async for name, value in parts:
+                if isinstance(value, UploadFile):
+                    output.append(
+                        {
+                            "name": name,
+                            "filename": value.filename,
+                            "content": (await value.read()).decode(),
+                        }
+                    )
+                    await value.close()
+                else:
+                    output.append({"name": name, "value": value})
+        await JSONResponse(output)(scope, receive, send)
+
+    client = test_client_factory(streaming_app)
+    response = client.post(
+        "/",
+        data={"option": "early"},
+        files={"file": ("f.txt", b"file contents", "text/plain")},
+    )
+    assert response.status_code == 200
+    assert response.json() == [
+        {"name": "option", "value": "early"},
+        {"name": "file", "filename": "f.txt", "content": "file contents"},
+    ]
+
+
+def test_iter_form_parts_raises_http_400_inside_app(test_client_factory: TestClientFactory) -> None:
+    async def limited_app(scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        async with aclosing(request.iter_form_parts(max_fields=1)) as parts:
+            async for _ in parts:
+                pass
+
+    # Wrapping the raw ASGI app in a Starlette application puts `"app"` in the
+    # scope, so `MultiPartException` is translated into an HTTP 400 response.
+    client = test_client_factory(Starlette(routes=[Mount("/", app=limited_app)]))
+    response = client.post(
+        "/",
+        data=(
+            b"--B\r\n"
+            b'Content-Disposition: form-data; name="one"\r\n\r\n1\r\n'
+            b"--B\r\n"
+            b'Content-Disposition: form-data; name="two"\r\n\r\n2\r\n'
+            b"--B--\r\n"
+        ),
+        headers={"Content-Type": "multipart/form-data; boundary=B"},
+    )
+    assert response.status_code == 400
+    assert response.text == "Too many fields. Maximum number of fields is 1."
+
+
+def test_iter_form_parts_raw_app_reraises_multipart_exception(
+    test_client_factory: TestClientFactory,
+) -> None:
+    async def limited_app(scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        async with aclosing(request.iter_form_parts(max_fields=1)) as parts:
+            async for _ in parts:
+                pass
+
+    # Without an application in the scope, the parser exception propagates.
+    client = test_client_factory(limited_app)
+    with pytest.raises(MultiPartException, match="Too many fields"):
+        client.post(
+            "/",
+            data=(
+                b"--B\r\n"
+                b'Content-Disposition: form-data; name="one"\r\n\r\n1\r\n'
+                b"--B\r\n"
+                b'Content-Disposition: form-data; name="two"\r\n\r\n2\r\n'
+                b"--B--\r\n"
+            ),
+            headers={"Content-Type": "multipart/form-data; boundary=B"},
+        )

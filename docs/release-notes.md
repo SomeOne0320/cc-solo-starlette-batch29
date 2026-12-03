@@ -2,6 +2,12 @@
 toc_depth: 2
 ---
 
+## Unreleased
+
+#### Added
+
+* Add `Request.iter_form_parts()` to asynchronously iterate multipart and URL-encoded form parts in request order as each one is fully received, without waiting for the whole body to be uploaded.
+
 ## 1.10.0 (October 24, 2026)
 
 #### Changed

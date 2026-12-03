@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Generic, NoReturn, cast
 import anyio
 
 from starlette._utils import AwaitableOrContextManager, AwaitableOrContextManagerWrapper
-from starlette.datastructures import URL, Address, FormData, Headers, QueryParams, State
+from starlette.datastructures import URL, Address, FormData, Headers, QueryParams, State, UploadFile
 from starlette.exceptions import HTTPException
 from starlette.formparsers import FormParser, MultiPartException, MultiPartParser
 from starlette.types import Message, Receive, Scope, Send
@@ -324,6 +324,70 @@ class Request(HTTPConnection[StateT]):
         return AwaitableOrContextManagerWrapper(
             self._get_form(max_files=max_files, max_fields=max_fields, max_part_size=max_part_size)
         )
+
+    async def iter_form_parts(
+        self,
+        *,
+        max_files: int | float = 1000,
+        max_fields: int | float = 1000,
+        max_part_size: int = 1024 * 1024,
+    ) -> AsyncGenerator[tuple[str, str | UploadFile], None]:
+        """
+        Iterate over the form parts of the request as soon as each one is fully
+        received, without waiting for the whole request body to be uploaded.
+
+        Each item is a ``(name, value)`` tuple, yielded in the order the parts
+        arrive in the request. Repeated field names keep their original order.
+        Text fields are yielded as ``str`` and uploaded files as `UploadFile`
+        instances, spooled with the same temporary file strategy used by
+        `form()`.
+
+        This is useful when the first parts of the form (for example regular
+        options fields) are needed to decide how to handle later, possibly
+        large, file uploads.
+
+        The same configurable limits as `form()` apply. Files already handed
+        out are owned by the caller, which is responsible for closing them;
+        files opened by the parser but not yet handed out are closed
+        automatically if the generator is closed early, if parsing fails, or if
+        the client disconnects.
+
+        Only ``multipart/form-data`` and
+        ``application/x-www-form-urlencoded`` requests yield parts. Other
+        content types yield nothing, matching `form()`.
+        """
+        assert parse_options_header is not None, "The `python-multipart` library must be installed to use form parsing."
+        content_type_header = self.headers.get("Content-Type")
+        content_type: bytes
+        content_type, _ = parse_options_header(content_type_header)
+        try:
+            if content_type == b"multipart/form-data":
+                async with aclosing(self.stream()) as stream:
+                    multipart_parser = MultiPartParser(
+                        self.headers,
+                        stream,
+                        max_files=max_files,
+                        max_fields=max_fields,
+                        max_part_size=max_part_size,
+                    )
+                    async with aclosing(multipart_parser.iter_parts()) as parts:
+                        async for name, value in parts:
+                            yield name, value
+            elif content_type == b"application/x-www-form-urlencoded":
+                async with aclosing(self.stream()) as stream:
+                    form_parser = FormParser(
+                        self.headers,
+                        stream,
+                        max_fields=max_fields,
+                        max_part_size=max_part_size,
+                    )
+                    async with aclosing(form_parser.iter_parts()) as parts:
+                        async for name, value in parts:
+                            yield name, value
+        except MultiPartException as exc:
+            if "app" in self.scope:
+                raise HTTPException(status_code=400, detail=exc.message)
+            raise exc
 
     async def close(self) -> None:
         if self._form is not None:  # pragma: no branch

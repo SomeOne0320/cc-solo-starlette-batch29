@@ -3,10 +3,11 @@ from __future__ import annotations
 import codecs
 import sys
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import Enum
 from tempfile import SpooledTemporaryFile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import unquote_plus
 
 from starlette.datastructures import FormData, Headers, UploadFile
@@ -88,7 +89,11 @@ class FormParser:
         self._current_fields = 0
         self._field_name = bytearray()
         self._field_value = bytearray()
+        # Items accumulated by `parse()` to build the final `FormData`.
         self._items: list[tuple[str, str | UploadFile]] = []
+        # Items already fully parsed but not yet handed out by `iter_parts()`.
+        self._pending: list[tuple[str, str]] = []
+        self._iter_failed = False
 
     def on_field_start(self) -> None:
         self._current_field_size = 0
@@ -113,9 +118,11 @@ class FormParser:
             raise MultiPartException(f"Too many fields. Maximum number of fields is {self.max_fields}.")
         name = unquote_plus(self._field_name.decode("latin-1"))
         value = unquote_plus(self._field_value.decode("latin-1"))
-        self._items.append((name, value))
+        self._pending.append((name, value))
 
-    async def parse(self) -> FormData:
+    async def iter_parts(self) -> AsyncGenerator[tuple[str, str], None]:
+        if self._iter_failed:
+            return
         callbacks: QuerystringCallbacks = {
             "on_field_start": self.on_field_start,
             "on_field_name": self.on_field_name,
@@ -124,9 +131,35 @@ class FormParser:
         }
         parser = multipart.QuerystringParser(callbacks)
 
-        async for chunk in self.stream:
-            parser.write(chunk)
-        parser.finalize()
+        try:
+            # Hand out every completed field before pulling another chunk from
+            # the request, so a field is available as soon as it is fully
+            # received instead of after the next `receive()` call.
+            while True:
+                while self._pending:
+                    yield self._pending.pop(0)
+                try:
+                    chunk = await self.stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                parser.write(chunk)
+            parser.finalize()
+        except BaseException:
+            # Drop anything that was parsed but not handed out yet, so it can
+            # never be observed after a failed or cancelled parse. Mark the
+            # generator as failed so closing it later (for example via
+            # `aclosing()`) doesn't re-run the parser and raise again.
+            self._iter_failed = True
+            self._pending.clear()
+            self._items.clear()
+            raise
+        while self._pending:
+            yield self._pending.pop(0)
+
+    async def parse(self) -> FormData:
+        async with aclosing(self.iter_parts()) as parts:
+            async for name, value in parts:
+                self._items.append((name, value))
 
         return FormData(self._items)
 
@@ -151,7 +184,10 @@ class MultiPartParser:
         self.stream = stream
         self.max_files = max_files
         self.max_fields = max_fields
+        # Parts accumulated by `parse()` to build the final `FormData`.
         self.items: list[tuple[str, str | UploadFile]] = []
+        # Parts already fully parsed but not yet handed out by `iter_parts()`.
+        self._pending: list[tuple[str, str | UploadFile]] = []
         self._current_files = 0
         self._current_fields = 0
         self._current_partial_header_name: bytes = b""
@@ -161,6 +197,7 @@ class MultiPartParser:
         self._file_parts_to_write: list[tuple[MultipartPart, bytes]] = []
         self._file_parts_to_finish: list[MultipartPart] = []
         self._files_to_close_on_error: list[SpooledTemporaryFile[bytes]] = []
+        self._iter_failed = False
         self.max_part_size = max_part_size
 
     def on_part_begin(self) -> None:
@@ -177,7 +214,7 @@ class MultiPartParser:
 
     def on_part_end(self) -> None:
         if self._current_part.file is None:
-            self.items.append(
+            self._pending.append(
                 (
                     self._current_part.field_name,
                     _user_safe_decode(self._current_part.data, self._charset),
@@ -185,10 +222,10 @@ class MultiPartParser:
             )
         else:
             self._file_parts_to_finish.append(self._current_part)
-            # The file can be added to the items right now even though it's not
-            # finished yet, because it will be finished in the `parse()` method, before
-            # self.items is used in the return value.
-            self.items.append((self._current_part.field_name, self._current_part.file))
+            # The file can be queued right now even though it's not finished
+            # yet, because it is written and rewound in `iter_parts()` before
+            # being handed out.
+            self._pending.append((self._current_part.field_name, self._current_part.file))
 
     def on_header_field(self, data: bytes, start: int, end: int) -> None:
         self._current_partial_header_name += data[start:end]
@@ -232,7 +269,9 @@ class MultiPartParser:
     def on_end(self) -> None:
         pass
 
-    async def parse(self) -> FormData:
+    async def iter_parts(self) -> AsyncGenerator[tuple[str, str | UploadFile], None]:
+        if self._iter_failed:
+            return
         # Parse the Content-Type header to get the multipart boundary.
         _, params = parse_options_header(self.headers["Content-Type"])
         charset = params.get(b"charset", "utf-8")
@@ -261,8 +300,18 @@ class MultiPartParser:
 
         try:
             parser = multipart.MultipartParser(boundary, callbacks)
-            # Feed the parser with data from the request.
-            async for chunk in self.stream:
+            # Hand out every completed part before pulling another chunk from
+            # the request, so a part is available as soon as it is fully
+            # received instead of after the next `receive()` call.
+            while True:
+                while self._pending:
+                    item = self._pending.pop(0)
+                    self._release_file_ownership(item)
+                    yield item
+                try:
+                    chunk = await self.stream.__anext__()
+                except StopAsyncIteration:
+                    break
                 parser.write(chunk)
                 # Write file data, it needs to use await with the UploadFile methods
                 # that call the corresponding file methods *in a threadpool*,
@@ -279,11 +328,40 @@ class MultiPartParser:
                 self._file_parts_to_finish.clear()
             parser.finalize()
         except BaseException as exc:
-            # Close all the files if parsing or reading the request stream fails.
+            # Close all the files the parser still owns if parsing or reading
+            # the request stream fails, or if the consumer abandons the
+            # generator early. Files that were already handed out are owned by
+            # the caller and are left open. Mark the generator as failed so
+            # closing it later (for example via `aclosing()`) doesn't re-run the
+            # parser and raise again.
+            self._iter_failed = True
             for file in self._files_to_close_on_error:
                 file.close()
+            self._files_to_close_on_error.clear()
+            self._pending.clear()
+            self.items.clear()
             if isinstance(exc, FormParserError):
                 raise MultiPartException("Invalid multipart data.") from exc
             raise
+        # Flush any part completed by `finalize()`.
+        while self._pending:
+            item = self._pending.pop(0)
+            self._release_file_ownership(item)
+            yield item
 
+    def _release_file_ownership(self, item: tuple[str, str | UploadFile]) -> None:
+        # Once a file part is handed out, the caller owns its lifecycle, so the
+        # parser must no longer close it on error or early shutdown.
+        _, value = item
+        if isinstance(value, UploadFile):
+            spooled = cast("SpooledTemporaryFile[bytes]", value.file)
+            try:
+                self._files_to_close_on_error.remove(spooled)
+            except ValueError:
+                pass
+
+    async def parse(self) -> FormData:
+        async with aclosing(self.iter_parts()) as parts:
+            async for name, value in parts:
+                self.items.append((name, value))
         return FormData(self.items)
